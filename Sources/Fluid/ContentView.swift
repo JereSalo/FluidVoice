@@ -1088,8 +1088,16 @@ struct ContentView: View {
     // Audio settings merged into SettingsView
 
     private func refreshDevices() {
-        self.inputDevices = AudioDevice.listInputDevices()
-        self.outputDevices = AudioDevice.listOutputDevices()
+        // Query CoreAudio off the main thread to avoid blocking/deadlocking
+        // during device topology changes (CoreAudio may still hold internal locks).
+        DispatchQueue.global(qos: .userInitiated).async {
+            let inputs = AudioDevice.listInputDevices()
+            let outputs = AudioDevice.listOutputDevices()
+            DispatchQueue.main.async {
+                self.inputDevices = inputs
+                self.outputDevices = outputs
+            }
+        }
     }
 
     // MARK: - Model Management Functions

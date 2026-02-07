@@ -536,7 +536,7 @@ final class ASRService: ObservableObject {
             DebugLogger.shared.debug("✅ startEngine() completed", source: "ASRService")
 
             DebugLogger.shared.debug("🎧 Setting up engine tap...", source: "ASRService")
-            try self.setupEngineTap()
+            try await self.setupEngineTap()
             DebugLogger.shared.debug("✅ Engine tap setup complete", source: "ASRService")
 
             // Pause system media AFTER successful audio setup but BEFORE setting isRunning
@@ -667,12 +667,18 @@ final class ASRService: ObservableObject {
         self.engine.stop()
         DebugLogger.shared.debug("✅ Engine stopped", source: "ASRService")
 
-        // Recreate the engine instance instead of calling reset() to prevent format corruption
-        // VoiceInk approach: tearing down and rebuilding ensures fresh, valid audio format on restart
-        DebugLogger.shared.debug("🗑️ Deallocating old engine and creating fresh instance...", source: "ASRService")
-        self.engineStorage = nil // Explicitly release old engine
-        // New engine will be lazily created on next access via computed property
-        DebugLogger.shared.debug("✅ Engine instance recreated", source: "ASRService")
+        // Deallocate old engine off the main thread — releasing an AVAudioEngine whose
+        // underlying audio device just died can block in CoreAudio teardown.
+        DebugLogger.shared.debug("🗑️ Deallocating old engine on background thread...", source: "ASRService")
+        let oldEngine = self.engineStorage
+        self.engineStorage = nil
+        if let oldEngine {
+            DispatchQueue.global(qos: .utility).async {
+                _ = oldEngine
+                DebugLogger.shared.debug("✅ Old engine deallocated on background thread", source: "ASRService")
+            }
+        }
+        DebugLogger.shared.debug("✅ Engine storage cleared", source: "ASRService")
 
         // CRITICAL FIX: Await completion of streaming task AND any pending transcriptions
         // This prevents use-after-free crashes (EXC_BAD_ACCESS) when clearing buffer
@@ -809,14 +815,25 @@ final class ASRService: ObservableObject {
         self.engine.stop()
         DebugLogger.shared.debug("Engine stopped", source: "ASRService")
 
-        // Recreate engine instance to release resources (same as stop())
-        DebugLogger.shared.debug("🗑️ Deallocating old engine and creating fresh instance...", source: "ASRService")
+        // Deallocate old engine off the main thread — releasing an AVAudioEngine whose
+        // underlying audio device just died can block in CoreAudio teardown.
+        DebugLogger.shared.debug("🗑️ Deallocating old engine on background thread...", source: "ASRService")
+        let oldEngine = self.engineStorage
         self.engineStorage = nil
-        DebugLogger.shared.debug("✅ Engine instance recreated", source: "ASRService")
+        if let oldEngine {
+            DispatchQueue.global(qos: .utility).async {
+                // Release reference off main thread; dealloc happens here
+                _ = oldEngine
+                DebugLogger.shared.debug("✅ Old engine deallocated on background thread", source: "ASRService")
+            }
+        }
+        DebugLogger.shared.debug("✅ Engine storage cleared", source: "ASRService")
 
         // CRITICAL FIX: Await completion of streaming task AND any pending transcriptions
         // This prevents use-after-free crashes (EXC_BAD_ACCESS) when clearing buffer
+        DebugLogger.shared.debug("⏳ Awaiting stopStreamingTimerAndAwait()...", source: "ASRService")
         await self.stopStreamingTimerAndAwait()
+        DebugLogger.shared.debug("✅ stopStreamingTimerAndAwait() completed", source: "ASRService")
 
         // NOW it's safe to clear the buffer
         self.audioBuffer.clear()
@@ -831,6 +848,7 @@ final class ASRService: ObservableObject {
             await MediaPlaybackService.shared.resumeIfWePaused(true)
             DebugLogger.shared.info("🎵 Resumed system media after stopping without transcription", source: "ASRService")
         }
+        DebugLogger.shared.debug("✅ stopWithoutTranscription() completed", source: "ASRService")
     }
 
     private func configureSession() throws {
@@ -1262,7 +1280,7 @@ final class ASRService: ObservableObject {
         self.engine.inputNode.removeTap(onBus: 0)
     }
 
-    private func setupEngineTap() throws {
+    private func setupEngineTap() async throws {
         DebugLogger.shared.debug("🎧 setupEngineTap() - ENTERED", source: "ASRService")
         let input = self.engine.inputNode
 
@@ -1273,7 +1291,6 @@ final class ASRService: ObservableObject {
         var inFormat = input.inputFormat(forBus: 0)
         var retryCount = 0
         let maxRetries = 5
-        let retryDelayMs: UInt32 = 100_000 // 100ms in microseconds
 
         while inFormat.sampleRate == 0 || inFormat.channelCount == 0 {
             retryCount += 1
@@ -1294,9 +1311,8 @@ final class ASRService: ObservableObject {
                 source: "ASRService"
             )
 
-            // Small synchronous delay to let HAL initialize
-            // Using usleep since we're on MainActor and need to block briefly
-            usleep(retryDelayMs)
+            // Non-blocking delay to let HAL initialize without freezing the main thread
+            try await Task.sleep(nanoseconds: 100_000_000) // 100ms
 
             // Re-query the format
             inFormat = input.inputFormat(forBus: 0)
@@ -1331,21 +1347,51 @@ final class ASRService: ObservableObject {
             return
         }
 
+        guard !self.isHandlingDeviceChange else {
+            DebugLogger.shared.debug("Skipping default-input-changed (device change already in progress)", source: "ASRService")
+            return
+        }
+
         // Restart engine to bind to the new default input and resume level publishing
         if self.isRunning {
+            self.isHandlingDeviceChange = true
+
             self.removeEngineTap()
             self.engine.stop()
-            // Recreate engine for system device change
+            // Recreate engine for system device change — release old off main thread
+            let oldEngineForDefault = self.engineStorage
             self.engineStorage = nil
+            if let oldEngineForDefault {
+                DispatchQueue.global(qos: .utility).async { _ = oldEngineForDefault }
+            }
             do {
                 try self.configureSession()
                 try self.startEngine()
-                try self.setupEngineTap()
-            } catch {}
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    defer { self.isHandlingDeviceChange = false }
+                    do {
+                        try await self.setupEngineTap()
+                    } catch {
+                        DebugLogger.shared.error("Failed to setup engine tap after default input change: \(error)", source: "ASRService")
+                    }
+                }
+            } catch {
+                self.isHandlingDeviceChange = false
+            }
         }
         // Nudge visualizer
-        DispatchQueue.main.async { self.audioLevelSubject.send(0.0) }
+        self.audioLevelSubject.send(0.0)
     }
+
+    /// Guards against re-entrant engine restarts when multiple device change
+    /// notifications fire in quick succession (e.g. USB plug-in triggers both
+    /// device-list-changed and default-input-changed).
+    private var isHandlingDeviceChange = false
+
+    /// Debounce work items to coalesce rapid CoreAudio notifications
+    private var deviceListDebounceWork: DispatchWorkItem?
+    private var defaultInputDebounceWork: DispatchWorkItem?
 
     private var defaultInputListenerInstalled = false
     private var defaultInputListenerToken: AudioObjectPropertyListenerBlock?
@@ -1357,7 +1403,16 @@ final class ASRService: ObservableObject {
             mElement: kAudioObjectPropertyElementMain
         )
         let token: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            self?.handleDefaultInputChanged()
+            // Debounce and defer to avoid deadlock: CoreAudio may hold an internal lock
+            // during this callback, and our handler calls synchronous
+            // AudioObjectGetPropertyData which would wait for the same lock.
+            // Also coalesces rapid duplicate notifications from a single device change.
+            DispatchQueue.main.async {
+                self?.defaultInputDebounceWork?.cancel()
+                let work = DispatchWorkItem { [weak self] in self?.handleDefaultInputChanged() }
+                self?.defaultInputDebounceWork = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: work)
+            }
         }
         let status = AudioObjectAddPropertyListenerBlock(
             AudioObjectID(kAudioObjectSystemObject),
@@ -1392,7 +1447,16 @@ final class ASRService: ObservableObject {
         )
 
         let token: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            self?.handleDeviceListChanged()
+            // Debounce and defer to avoid deadlock: CoreAudio may hold an internal lock
+            // during this callback, and our handler calls synchronous
+            // AudioObjectGetPropertyData which would wait for the same lock.
+            // Also coalesces rapid duplicate notifications from a single device change.
+            DispatchQueue.main.async {
+                self?.deviceListDebounceWork?.cancel()
+                let work = DispatchWorkItem { [weak self] in self?.handleDeviceListChanged() }
+                self?.deviceListDebounceWork = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: work)
+            }
         }
         let status = AudioObjectAddPropertyListenerBlock(
             AudioObjectID(kAudioObjectSystemObject),
@@ -1424,7 +1488,8 @@ final class ASRService: ObservableObject {
         )
 
         let token: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            self?.handleDeviceAvailabilityChanged(deviceID: deviceID)
+            // Defer to next runloop pass to avoid blocking inside CoreAudio callback
+            DispatchQueue.main.async { self?.handleDeviceAvailabilityChanged(deviceID: deviceID) }
         }
         let status = AudioObjectAddPropertyListenerBlock(
             deviceID,
@@ -1464,73 +1529,89 @@ final class ASRService: ObservableObject {
 
     /// Handles device list changes (new device connected or device removed)
     private func handleDeviceListChanged() {
+        guard !self.isHandlingDeviceChange else {
+            DebugLogger.shared.debug("Skipping device-list-changed (device change already in progress)", source: "ASRService")
+            return
+        }
+        self.isHandlingDeviceChange = true
+
         DebugLogger.shared.info("🔄 Device list changed - checking for new/removed devices", source: "ASRService")
 
-        // Get current device list
-        let currentDevices = AudioDevice.listInputDevices()
-        DebugLogger.shared.debug("Current input devices: \(currentDevices.map { $0.name }.joined(separator: ", "))", source: "ASRService")
-
-        // Check if preferred device is now available (for auto-switch)
-        if let preferredUID = SettingsStore.shared.preferredInputDeviceUID,
-           let preferredDevice = currentDevices.first(where: { $0.uid == preferredUID })
-        {
-            // If we're currently using a fallback (system default), switch to preferred device
+        // Perform CoreAudio queries off the main thread to avoid blocking/deadlocking
+        // during device topology changes (CoreAudio may still hold internal locks).
+        let preferredUID = SettingsStore.shared.preferredInputDeviceUID
+        let cachedUIDs = self.cachedDeviceUIDs
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let currentDevices = AudioDevice.listInputDevices()
             let systemDefault = AudioDevice.getDefaultInputDevice()
-            if let currentDevice = getCurrentlyBoundInputDevice(),
-               currentDevice.uid != preferredUID,
-               currentDevice.uid == systemDefault?.uid
-            {
-                DebugLogger.shared.info(
-                    "🔌 Preferred device '\(preferredDevice.name)' reconnected. Auto-switching...",
-                    source: "ASRService"
-                )
 
-                // If recording, restart with new device
-                if self.isRunning {
-                    DebugLogger.shared.info("Recording in progress - restarting engine with preferred device", source: "ASRService")
-                    self.restartEngineWithDevice(preferredDevice)
-                } else {
-                    // Just update the binding for next recording
-                    DebugLogger.shared.info("Not recording - updating binding for next session", source: "ASRService")
-                    _ = self.setEngineInputDevice(
-                        deviceID: preferredDevice.id,
-                        deviceUID: preferredDevice.uid,
-                        deviceName: preferredDevice.name
-                    )
-                }
-            }
-        }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                defer { self.isHandlingDeviceChange = false }
 
-        // Check for newly connected Bluetooth devices (auto-switch)
-        for device in currentDevices {
-            if device.name.localizedCaseInsensitiveContains("airpods") ||
-                device.name.localizedCaseInsensitiveContains("bluetooth")
-            {
-                // Check if this is a newly appeared device
-                let wasAvailable = self.checkDeviceWasAvailable(device.uid)
-                if !wasAvailable {
-                    DebugLogger.shared.info(
-                        "🎧 New Bluetooth device detected: '\(device.name)'. Auto-switching...",
-                        source: "ASRService"
-                    )
+                DebugLogger.shared.debug("Current input devices: \(currentDevices.map { $0.name }.joined(separator: ", "))", source: "ASRService")
 
-                    // Update preferred device setting
-                    SettingsStore.shared.preferredInputDeviceUID = device.uid
-                    DebugLogger.shared.debug("Updated preferred input device to: \(device.uid)", source: "ASRService")
+                // Check if preferred device is now available (for auto-switch)
+                if let preferredUID,
+                   let preferredDevice = currentDevices.first(where: { $0.uid == preferredUID })
+                {
+                    // If we're currently using a fallback (system default), switch to preferred device
+                    if let currentDevice = self.getCurrentlyBoundInputDevice(),
+                       currentDevice.uid != preferredUID,
+                       currentDevice.uid == systemDefault?.uid
+                    {
+                        DebugLogger.shared.info(
+                            "🔌 Preferred device '\(preferredDevice.name)' reconnected. Auto-switching...",
+                            source: "ASRService"
+                        )
 
-                    // If recording, restart with new device
-                    if self.isRunning {
-                        DebugLogger.shared.info("Recording in progress - restarting engine with new Bluetooth device", source: "ASRService")
-                        self.restartEngineWithDevice(device)
-                    } else {
-                        DebugLogger.shared.info("Not recording - Bluetooth device will be used on next recording", source: "ASRService")
+                        // If recording, restart with new device
+                        if self.isRunning {
+                            DebugLogger.shared.info("Recording in progress - restarting engine with preferred device", source: "ASRService")
+                            self.restartEngineWithDevice(preferredDevice)
+                        } else {
+                            // Just update the binding for next recording
+                            DebugLogger.shared.info("Not recording - updating binding for next session", source: "ASRService")
+                            _ = self.setEngineInputDevice(
+                                deviceID: preferredDevice.id,
+                                deviceUID: preferredDevice.uid,
+                                deviceName: preferredDevice.name
+                            )
+                        }
                     }
                 }
+
+                // Check for newly connected Bluetooth devices (auto-switch)
+                for device in currentDevices {
+                    if device.name.localizedCaseInsensitiveContains("airpods") ||
+                        device.name.localizedCaseInsensitiveContains("bluetooth")
+                    {
+                        // Check if this is a newly appeared device
+                        if !cachedUIDs.contains(device.uid) {
+                            DebugLogger.shared.info(
+                                "🎧 New Bluetooth device detected: '\(device.name)'. Auto-switching...",
+                                source: "ASRService"
+                            )
+
+                            // Update preferred device setting
+                            SettingsStore.shared.preferredInputDeviceUID = device.uid
+                            DebugLogger.shared.debug("Updated preferred input device to: \(device.uid)", source: "ASRService")
+
+                            // If recording, restart with new device
+                            if self.isRunning {
+                                DebugLogger.shared.info("Recording in progress - restarting engine with new Bluetooth device", source: "ASRService")
+                                self.restartEngineWithDevice(device)
+                            } else {
+                                DebugLogger.shared.info("Not recording - Bluetooth device will be used on next recording", source: "ASRService")
+                            }
+                        }
+                    }
+                }
+
+                // Cache device list for next comparison
+                self.cacheCurrentDeviceList(currentDevices)
             }
         }
-
-        // Cache device list for next comparison
-        self.cacheCurrentDeviceList(currentDevices)
     }
 
     /// Handles device availability changes (device disconnected or reconnected)
@@ -1554,28 +1635,94 @@ final class ASRService: ObservableObject {
             // Device disconnected
             DebugLogger.shared.warning("❌ Monitored device (ID: \(deviceID)) DISCONNECTED", source: "ASRService")
 
+            // Stop monitoring the dead device
+            self.stopMonitoringDevice()
+
             if self.isRunning {
-                // Cancel recording if device disconnects during recording
-                DebugLogger.shared.error(
-                    "🛑 Recording CANCELLED: Audio device disconnected during recording",
+                // Try to seamlessly hot-swap to another available device instead of
+                // killing the recording. Query devices on a background thread since
+                // CoreAudio may still be settling after the topology change.
+                DebugLogger.shared.info(
+                    "🔄 Device died during recording — attempting seamless hot-swap to fallback device",
                     source: "ASRService"
                 )
 
-                Task { @MainActor in
-                    await self.stopWithoutTranscription()
+                // Tear down the dead engine immediately (tap + stop) so it doesn't block
+                self.removeEngineTap()
+                self.engine.stop()
+                let oldEngine = self.engineStorage
+                self.engineStorage = nil
+                if let oldEngine {
+                    DispatchQueue.global(qos: .utility).async { _ = oldEngine }
+                }
 
-                    // Notify user
-                    NotificationCenter.default.post(
-                        name: NSNotification.Name("ASRServiceDeviceDisconnected"),
-                        object: nil,
-                        userInfo: ["errorMessage": "Recording cancelled: Audio device disconnected"]
-                    )
+                // Query available devices off-main, then hot-swap on main
+                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                    // Small delay to let CoreAudio finish topology change
+                    Thread.sleep(forTimeInterval: 0.3)
+                    let availableInputs = AudioDevice.listInputDevices()
+                    let defaultDevice = AudioDevice.getDefaultInputDevice()
+
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.isRunning else { return }
+
+                        // Pick best fallback: prefer the new default, otherwise first available
+                        guard let fallback = defaultDevice ?? availableInputs.first else {
+                            DebugLogger.shared.error(
+                                "🛑 No fallback device available — cancelling recording",
+                                source: "ASRService"
+                            )
+                            Task { @MainActor in
+                                await self.stopWithoutTranscription()
+                                NotificationCenter.default.post(
+                                    name: NSNotification.Name("ASRServiceDeviceDisconnected"),
+                                    object: nil,
+                                    userInfo: ["errorMessage": "Recording cancelled: No audio device available"]
+                                )
+                            }
+                            return
+                        }
+
+                        DebugLogger.shared.info(
+                            "🔄 Hot-swapping to fallback device: '\(fallback.name)' (uid: \(fallback.uid))",
+                            source: "ASRService"
+                        )
+
+                        do {
+                            // Build a fresh engine with the fallback device
+                            _ = self.engine.inputNode
+                            _ = self.setEngineInputDevice(
+                                deviceID: fallback.id,
+                                deviceUID: fallback.uid,
+                                deviceName: fallback.name
+                            )
+                            try self.configureSession()
+                            try self.startEngine()
+
+                            Task { @MainActor [weak self] in
+                                guard let self else { return }
+                                do {
+                                    try await self.setupEngineTap()
+                                    self.startMonitoringDevice(fallback.id)
+                                    DebugLogger.shared.info(
+                                        "✅ Seamless hot-swap successful — recording continues with '\(fallback.name)'",
+                                        source: "ASRService"
+                                    )
+                                } catch {
+                                    DebugLogger.shared.error("❌ Hot-swap tap setup failed: \(error)", source: "ASRService")
+                                    await self.stopWithoutTranscription()
+                                }
+                            }
+                        } catch {
+                            DebugLogger.shared.error("❌ Hot-swap engine start failed: \(error)", source: "ASRService")
+                            Task { @MainActor in
+                                await self.stopWithoutTranscription()
+                            }
+                        }
+                    }
                 }
             } else {
                 DebugLogger.shared.info("Not recording - device disconnect handled gracefully", source: "ASRService")
-                // Just stop monitoring - don't try to set engine device when engine may not exist
-                self.stopMonitoringDevice()
-                DebugLogger.shared.info("✅ Stopped monitoring disconnected device", source: "ASRService")
             }
         } else if status == noErr, isAlive != 0 {
             DebugLogger.shared.info("✅ Device (ID: \(deviceID)) is still alive", source: "ASRService")
@@ -1602,22 +1749,34 @@ final class ASRService: ObservableObject {
         self.engine.stop()
 
         do {
-            // Recreate engine for hot-swap instead of reset
+            // Recreate engine for hot-swap — release old engine off main thread
             DebugLogger.shared.debug("Recreating engine for device switch...", source: "ASRService")
+            let oldEngine = self.engineStorage
             self.engineStorage = nil
+            if let oldEngine {
+                DispatchQueue.global(qos: .utility).async { _ = oldEngine }
+            }
             _ = self.engine.inputNode // Create fresh engine with new node
             _ = self.setEngineInputDevice(deviceID: device.id, deviceUID: device.uid, deviceName: device.name)
 
             DebugLogger.shared.debug("Starting engine with new device...", source: "ASRService")
             try self.startEngine()
 
-            DebugLogger.shared.debug("Setting up engine tap...", source: "ASRService")
-            try self.setupEngineTap()
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                do {
+                    DebugLogger.shared.debug("Setting up engine tap...", source: "ASRService")
+                    try await self.setupEngineTap()
 
-            // Start monitoring the new device
-            self.startMonitoringDevice(device.id)
+                    // Start monitoring the new device
+                    self.startMonitoringDevice(device.id)
 
-            DebugLogger.shared.info("✅ HOT-SWAP successful - now recording with '\(device.name)'", source: "ASRService")
+                    DebugLogger.shared.info("✅ HOT-SWAP successful - now recording with '\(device.name)'", source: "ASRService")
+                } catch {
+                    DebugLogger.shared.error("❌ HOT-SWAP FAILED during tap setup: \(error)", source: "ASRService")
+                    await self.stopWithoutTranscription()
+                }
+            }
         } catch {
             DebugLogger.shared.error("❌ HOT-SWAP FAILED: \(error)", source: "ASRService")
 

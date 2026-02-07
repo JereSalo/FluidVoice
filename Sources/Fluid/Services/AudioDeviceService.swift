@@ -217,6 +217,9 @@ final class AudioHardwareObserver: ObservableObject {
     private var defaultInputListenerToken: AudioObjectPropertyListenerBlock?
     private var defaultOutputListenerToken: AudioObjectPropertyListenerBlock?
 
+    /// Debounce work item to coalesce rapid CoreAudio notifications into a single tick
+    private var debounceWork: DispatchWorkItem?
+
     init() {
         // IMPORTANT: Do NOT call register() here!
         // Calling AudioObjectAddPropertyListenerBlock during @StateObject init causes a race condition
@@ -255,14 +258,25 @@ final class AudioHardwareObserver: ObservableObject {
         let queue = DispatchQueue.main
         let sys = AudioObjectID(kAudioObjectSystemObject)
 
-        let devicesToken: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            self?.changeTick &+= 1
+        // Each listener debounces into a single coalesced tick to avoid rapid-fire
+        // notifications (e.g. USB plug-in fires device-list + default-input changes
+        // nearly simultaneously). This also defers work out of the CoreAudio listener
+        // callback context, avoiding potential deadlocks from synchronous
+        // AudioObjectGetPropertyData calls downstream (e.g. refreshDevices in ContentView).
+        let debouncedBump: () -> Void = { [weak self] in
+            self?.debounceWork?.cancel()
+            let work = DispatchWorkItem { [weak self] in self?.changeTick &+= 1 }
+            self?.debounceWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: work)
         }
-        let defaultInToken: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            self?.changeTick &+= 1
+        let devicesToken: AudioObjectPropertyListenerBlock = { _, _ in
+            DispatchQueue.main.async { debouncedBump() }
         }
-        let defaultOutToken: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            self?.changeTick &+= 1
+        let defaultInToken: AudioObjectPropertyListenerBlock = { _, _ in
+            DispatchQueue.main.async { debouncedBump() }
+        }
+        let defaultOutToken: AudioObjectPropertyListenerBlock = { _, _ in
+            DispatchQueue.main.async { debouncedBump() }
         }
 
         let devicesStatus = AudioObjectAddPropertyListenerBlock(sys, &addrDevices, queue, devicesToken)
